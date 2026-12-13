@@ -8,6 +8,7 @@ pub mod kernel;
 pub mod mirror;
 pub mod platform;
 pub mod read;
+pub mod scroll;
 pub mod secctx;
 pub mod stub;
 pub mod tracking;
@@ -17,6 +18,7 @@ pub mod wayland;
 pub mod wayland_gen;
 
 use crate::compress::*;
+use crate::damage::union_damage;
 #[cfg(feature = "dmabuf")]
 use crate::dmabuf::*;
 #[cfg(feature = "gbmfallback")]
@@ -242,6 +244,8 @@ struct ApplyTaskDmabuf {
 enum ApplyTaskTarget {
     Dmabuf(ApplyTaskDmabuf),
     Shm(DecompTaskFile),
+    /** Move content inside a file, ignoring [ApplyTask::data] */
+    ShmMove(Arc<ShadowFdFileCore>, scroll::Move),
     MirrorOnly(DecompTaskMirror),
 }
 
@@ -547,6 +551,8 @@ pub struct ShadowFdFile {
     pub remote_bufsize: usize,
     readonly: bool,
     pub damage: Damage,
+    /** Where the last commit may have scrolled something */
+    pub scroll_area: Option<scroll::Area>,
     // note: Option used to extend safely; reconsider once mirror is mmapped
     // and ShadowFdFileCore contains just 'ExternalMapping' + 'InternalMapping'?
     pub core: Option<Arc<ShadowFdFileCore>>,
@@ -1158,6 +1164,7 @@ pub fn translate_shm_fd(
             buffer_size: size_lb,
             readonly: readonce,
             remote_bufsize: 0,
+            scroll_area: None,
             damage: if default_damage {
                 Damage::Everything
             } else {
@@ -1424,6 +1431,7 @@ fn process_sfd_msg(
                     buffer_size: size as usize,
                     readonly: false,
                     remote_bufsize: size as usize,
+                    scroll_area: None,
                     damage: Damage::Intervals(Vec::new()),
                     core,
                     pending_apply_tasks: 0,
@@ -1470,6 +1478,32 @@ fn process_sfd_msg(
 
             Ok(())
         }
+        WmsgType::BufferMove => {
+            let sfd_handle = get_sfd(&glob.map, remote_id).ok_or("RID not in map")?;
+            let mut sfd = sfd_handle.borrow_mut();
+            let ShadowFdVariant::File(data) = &mut sfd.data else {
+                return Err(tag!("Applying BufferMove to non-File ShadowFd"));
+            };
+            if data.readonly {
+                return Err(tag!("Applying BufferMove to readonly ShadowFd"));
+            }
+
+            data.pending_apply_tasks += 1;
+            let t = DecompTask {
+                sequence: None,
+                msg_view,
+                file_size: data.buffer_size,
+                compression: Compression::None,
+                target: DecompTarget::File(DecompTaskFile {
+                    skip_mirror: false,
+                    target: data.core.as_ref().unwrap().clone(),
+                }),
+            };
+            tasksys.tasks.lock().unwrap().decompress.push_back(t);
+            tasksys.task_notify.notify_one();
+            Ok(())
+        }
+
         WmsgType::BufferDiff => {
             let sfd_handle = get_sfd(&glob.map, remote_id).ok_or("RID not in map")?;
             let mut sfd = sfd_handle.borrow_mut();
@@ -2144,6 +2178,31 @@ fn split_damage(intervals: &[(usize, usize)], buf_size: usize) -> (usize, Vec<Ve
     (if has_trailing { trail_size } else { 0 }, parts)
 }
 
+/** Look for scrolled content. If there is some, move it in the mirror, and return the message to have
+ * the other side do the same, and the intervals in which the result may still differ. */
+fn move_scrolled_content(
+    rid: Rid,
+    core: &ShadowFdFileCore,
+    area: &scroll::Area,
+) -> Option<(Vec<u8>, Vec<(usize, usize)>)> {
+    let (start, end) = area.span()?;
+    if end > core.mapping.get_u32().len() {
+        return None;
+    }
+    /* If part of the mirror is in use, a diff without moving anything is still correct */
+    let mirror = core.mem_mirror.get_mut_range(4 * start..4 * end)?;
+    let moved = scroll::find_move(&core.mapping.get_u32()[start..end], mirror.data, area)?;
+    moved.apply(mirror.data, |_, _| ());
+    let moved = moved.offset_by(start);
+    debug!("Moving scrolled content for RID {}: {:?}", rid, moved);
+
+    let header = cat2x4(
+        build_wmsg_header(WmsgType::BufferMove, 8 + scroll::Move::LEN).to_le_bytes(),
+        rid.0.to_le_bytes(),
+    );
+    Some(([&header[..], &moved.to_bytes()].concat(), moved.damage(128)))
+}
+
 /** Check if a specific ShadowFd has been updated, and if so create the messages
  * or tasks required to replicate those updates.
  *
@@ -2154,6 +2213,7 @@ fn collect_updates(
     compression: Compression,
     tasksys: &TaskSystem,
     opts: &Options,
+    can_move: bool,
 ) -> Result<bool, String> {
     match &mut sfd.data {
         ShadowFdVariant::File(data) => {
@@ -2196,6 +2256,15 @@ fn collect_updates(
                     compression,
                 )?;
                 return Ok(true);
+            }
+
+            let scroll_area = data.scroll_area.take().filter(|_| can_move);
+            if let (Some(area), Damage::Intervals(old)) = (scroll_area, &data.damage) {
+                let core = data.core.as_ref().unwrap();
+                if let Some((msg, dmg)) = move_scrolled_content(sfd.remote_id, core, &area) {
+                    way_msg_output.other_messages.push(msg);
+                    data.damage = Damage::Intervals(union_damage(&old[..], &dmg[..], 128));
+                }
             }
 
             let full_region = &[(0, align(data.buffer_size, 64))];
@@ -3247,7 +3316,29 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
     let header = u32::from_le_bytes(msg[0..4].try_into().unwrap());
     let (len, t) = parse_wmsg_header(header).unwrap();
     let remote_id = Rid(i32::from_le_bytes(msg[4..8].try_into().unwrap()));
-    if t == WmsgType::BufferDiff {
+    if t == WmsgType::BufferMove {
+        let DecompTarget::File(target) = &task.target else {
+            return Err(tag!("BufferMove is only supported for files"));
+        };
+        let core = &target.target;
+        let moved = scroll::Move::from_bytes(&msg[8..len])
+            .ok_or_else(|| tag!("Invalid BufferMove message"))?;
+        let (start, end) = moved.span();
+        let size = std::cmp::min(core.mapping.get_u8().len(), core.mem_mirror.len());
+        if end > size / 4 {
+            return Err(tag!("BufferMove region too long, end 4*{} > {}", end, size));
+        }
+        Ok(DecompReturn::Shm(ApplyTask {
+            sequence: task.sequence.unwrap(),
+            data: Vec::new(),
+            is_diff_type: false,
+            ntrailing: 0,
+            target: ApplyTaskTarget::ShmMove(core.clone(), moved),
+            region_start: 4 * start,
+            region_end: 4 * end,
+            remote_id,
+        }))
+    } else if t == WmsgType::BufferDiff {
         let diff_size = u32::from_le_bytes(msg[8..12].try_into().unwrap());
         let ntrailing = u32::from_le_bytes(msg[12..16].try_into().unwrap());
 
@@ -3734,6 +3825,26 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
             cache.copy_ops.push(copy_handle);
             Ok(TaskOutput::DmabufApplyOp((copy_id, task.remote_id)))
         }
+        ApplyTaskTarget::ShmMove(ref core, moved) => {
+            let m = core
+                .mem_mirror
+                .get_mut_range(task.region_start..task.region_end)
+                .ok_or_else(|| {
+                    tag!(
+                        "Failed to acquire mirror range {}..{} when moving",
+                        task.region_start,
+                        task.region_end
+                    )
+                })?;
+            let start = task.region_start / 4;
+            let target = &core.mapping.get_u32()[start..task.region_end / 4];
+            moved.relative_to(start).apply(m.data, |dst, row| {
+                for (t, v) in target[dst..].iter().zip(row.chunks_exact(4)) {
+                    t.store(u32::from_ne_bytes(v.try_into().unwrap()), Ordering::Relaxed);
+                }
+            });
+            Ok(TaskOutput::ApplyDone(task.remote_id))
+        }
         ApplyTaskTarget::Shm(ref d) => {
             if task.is_diff_type {
                 debug!(
@@ -4138,6 +4249,7 @@ fn process_wayland_1(
             comp,
             tasksys,
             glob.opts,
+            glob.wire_version == WAYPIPE_PROTOCOL_VERSION,
         )?;
         if !keep {
             drop_list.push(*rid);

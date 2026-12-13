@@ -852,7 +852,7 @@ fn handle_client_conn(link_fd: OwnedFd, wayland_fd: OwnedFd, opts: &Options) -> 
     }
 
     let version = (((header >> 16) & 0xff) << 4) | (header >> 3) & 0xf;
-    let min_version = std::cmp::min(version, WAYPIPE_PROTOCOL_VERSION);
+    let min_version = choose_version(version);
     debug!(
         "Connection remote version is {}, local is {}, using {}",
         version, WAYPIPE_PROTOCOL_VERSION, min_version

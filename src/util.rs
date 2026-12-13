@@ -51,7 +51,28 @@ macro_rules! tag {
  * with original Waypipe.
  */
 pub const MIN_PROTOCOL_VERSION: u32 = 0x10;
-pub const WAYPIPE_PROTOCOL_VERSION: u32 = 0x11;
+/** The newest version shared with the original Waypipe */
+const COMMON_PROTOCOL_VERSION: u32 = 0x11;
+/** Adds BufferMove to [COMMON_PROTOCOL_VERSION]. This is the last version that the original Waypipe
+ * accepts, to stay clear of those it will use itself. */
+pub const WAYPIPE_PROTOCOL_VERSION: u32 = 0x1f;
+
+/** The version to use with a remote side that supports up to `remote` */
+pub fn choose_version(remote: u32) -> u32 {
+    if remote == WAYPIPE_PROTOCOL_VERSION {
+        remote
+    } else {
+        remote.min(COMMON_PROTOCOL_VERSION)
+    }
+}
+
+#[test]
+fn test_choose_version() {
+    assert_eq!(choose_version(0x10), 0x10);
+    assert_eq!(choose_version(0x11), 0x11);
+    assert_eq!(choose_version(0x12), 0x11);
+    assert_eq!(choose_version(0x1f), 0x1f);
+}
 pub const CONN_FIXED_BIT: u32 = 0x1 << 7;
 pub const CONN_UNSET_BIT: u32 = 0x1 << 31;
 pub const _CONN_RECONNECTABLE_BIT: u32 = 0x1 << 0;
@@ -129,6 +150,8 @@ pub enum WmsgType {
     /* Sent as the first message from the client to reveal the negotiated wire protocol
      * version. Format: header, u32 version field */
     Version = 23,
+    /** Copy a rectangle within a file, before applying further diffs; see [crate::scroll] */
+    BufferMove = 24,
 }
 
 pub fn align(x: usize, y: usize) -> usize {
@@ -199,6 +222,7 @@ pub fn parse_wmsg_header(header: u32) -> Option<(usize, WmsgType)> {
         21 => WmsgType::OpenTimeline,
         22 => WmsgType::SignalTimeline,
         23 => WmsgType::Version,
+        24 => WmsgType::BufferMove,
         _ => {
             return None;
         }

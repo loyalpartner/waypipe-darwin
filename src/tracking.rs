@@ -7,6 +7,7 @@ use crate::dmabuf::*;
 use crate::gbm::*;
 use crate::kernel::*;
 use crate::platform::*;
+use crate::scroll::Area;
 #[cfg(any(not(feature = "video"), not(feature = "gbmfallback")))]
 use crate::stub::*;
 use crate::tag;
@@ -760,20 +761,43 @@ fn get_damage_rects(surface: &ObjWlSurface, attachment: &BufferAttachment) -> Ve
     rects
 }
 
+/** Get the bounding box of the damage, in which content may have been scrolled, if the format is
+ * supported */
+fn get_scroll_area(buffer: &ObjWlBufferShm, bpp: u32, rects: &[Rect]) -> Option<Area> {
+    let offset = usize::try_from(buffer.offset).ok()?;
+    let stride = usize::try_from(buffer.stride).ok()?;
+    if bpp != 4 || offset % 4 != 0 || stride % 4 != 0 {
+        return None;
+    }
+    let x1 = rects.iter().map(|r| r.x1).min()? as usize;
+    let x2 = rects.iter().map(|r| r.x2).max()? as usize;
+    let y1 = rects.iter().map(|r| r.y1).min()? as usize;
+    let y2 = rects.iter().map(|r| r.y2).max()? as usize;
+    Some(Area {
+        start: (offset / 4)
+            .checked_add(y1.checked_mul(stride / 4)?)?
+            .checked_add(x1)?,
+        stride: stride / 4,
+        width: x2 - x1,
+        height: y2 - y1,
+    })
+}
+
 /** Compute the (disjoint) damage intervals for a shared memory pool used by the buffer,
- * using damage accumulated since the last time the buffer was committed */
+ * using damage accumulated since the last time the buffer was committed. Also returns the area to
+ * search for scrolled content. */
 fn get_damage_for_shm(
     buffer: &ObjWlBuffer,
     surface: &ObjWlSurface,
     attachment: &BufferAttachment,
-) -> Vec<(usize, usize)> {
+) -> (Vec<(usize, usize)>, Option<Area>) {
     let Some(shm_info) = &buffer.shm_info else {
         panic!();
     };
 
     let Some(layout) = get_shm_format_layout(shm_info.format) else {
         debug!("Format without known linear layout {}", shm_info.format);
-        return vec![damage_for_entire_buffer(shm_info)];
+        return (vec![damage_for_entire_buffer(shm_info)], None);
     };
     let [p0] = layout.planes else {
         debug!(
@@ -781,26 +805,28 @@ fn get_damage_for_shm(
             shm_info.format,
             layout.planes.len()
         );
-        return vec![damage_for_entire_buffer(shm_info)];
+        return (vec![damage_for_entire_buffer(shm_info)], None);
     };
     if p0.hsub.get() != 1 || p0.vsub.get() != 1 || p0.htex.get() != 1 || p0.vtex.get() != 1 {
         debug!(
             "Format {} has nontrivial texels or subsampling",
             shm_info.format
         );
-        return vec![damage_for_entire_buffer(shm_info)];
+        return (vec![damage_for_entire_buffer(shm_info)], None);
     }
     let bpp = p0.bpt.get();
 
     let mut rects = get_damage_rects(surface, attachment);
-    compute_damaged_segments(
+    let area = get_scroll_area(shm_info, bpp, &rects);
+    let segments = compute_damaged_segments(
         &mut rects[..],
         6,
         128,
         shm_info.offset.try_into().unwrap(),
         shm_info.stride.try_into().unwrap(),
         bpp as usize,
-    )
+    );
+    (segments, area)
 }
 
 /** Compute the (disjoint) damage intervals for the linear view of a DMABUF's contents,
@@ -2156,7 +2182,9 @@ pub fn process_way_msg(
                             match &y.damage {
                                 Damage::Everything => {}
                                 Damage::Intervals(old) => {
-                                    let dmg = get_damage_for_shm(buf_data, x, &current_attachment);
+                                    let (dmg, area) =
+                                        get_damage_for_shm(buf_data, x, &current_attachment);
+                                    y.scroll_area = area;
                                     y.damage =
                                         Damage::Intervals(union_damage(&old[..], &dmg[..], 128));
                                 }
