@@ -3411,6 +3411,107 @@ fn proto_damage_efficiency(info: TestInfo) -> TestResult {
     Ok(StatusOk::Pass)
 }
 
+/** Test that scrolled content is replicated, and is moved instead of sent again if both sides
+ * support this. */
+fn proto_shm_scroll(info: TestInfo) -> TestResult {
+    for wire_version in [None, Some(BUFFER_MOVE_VERSION - 1)] {
+        let client_opts = WaypipeOptions {
+            wire_version: None,
+            drm_node: None,
+            device_type: RenderDeviceType::Vulkan,
+            title_prefix: "",
+            compression: Compression::None,
+            video: VideoSetting::default(),
+        };
+        let server_opts = WaypipeOptions {
+            wire_version,
+            ..client_opts
+        };
+        run_protocol_test_with_opts(&info, &client_opts, &server_opts, &|mut ctx| {
+            let [display, registry, shm, comp, surface, pool, buffer, ..] = ID_SEQUENCE;
+
+            ctx.prog_write_passthrough(build_msgs(|dst| {
+                write_req_wl_display_get_registry(dst, display, registry);
+            }));
+            ctx.comp_write_passthrough(build_msgs(|dst| {
+                write_evt_wl_registry_global(dst, registry, 1, WL_SHM, 2);
+                write_evt_wl_registry_global(dst, registry, 2, WL_COMPOSITOR, 6);
+            }));
+
+            /* A sidebar that stays in place, next to a scrolled page */
+            let (w, h, sidebar) = (513_usize, 400_usize, 100_usize);
+            let (offset, stride) = (36, 4 * w + 12);
+            let file_sz = offset + h * stride + 7;
+            let draw = |scroll: usize| -> Vec<u8> {
+                let mut data = vec![0x55; file_sz];
+                for y in 0..h {
+                    for x in 0..w {
+                        let y0 = if x < sidebar { y } else { y + scroll };
+                        let color = ((x / 3 * 7919) ^ (y0 * 104729)) as u32;
+                        let start = offset + y * stride + 4 * x;
+                        data[start..start + 4].copy_from_slice(&color.to_le_bytes());
+                    }
+                }
+                data
+            };
+
+            let base = draw(50);
+            let buffer_fd = make_file_with_contents(&base).unwrap();
+            let setup_msgs = build_msgs(|dst| {
+                write_req_wl_registry_bind(dst, registry, 1, WL_SHM, 2, shm);
+                write_req_wl_registry_bind(dst, registry, 2, WL_COMPOSITOR, 6, comp);
+                write_req_wl_compositor_create_surface(dst, comp, surface);
+                write_req_wl_shm_create_pool(dst, shm, false, pool, file_sz as i32);
+                write_req_wl_shm_pool_create_buffer(
+                    dst,
+                    pool,
+                    buffer,
+                    offset as i32,
+                    w as i32,
+                    h as i32,
+                    stride as i32,
+                    WlShmFormat::Argb8888 as u32,
+                );
+                write_req_wl_shm_pool_destroy(dst, pool);
+                write_req_wl_surface_attach(dst, surface, buffer, 0, 0);
+                write_req_wl_surface_damage_buffer(dst, surface, 0, 0, i32::MAX, i32::MAX);
+                write_req_wl_surface_commit(dst, surface);
+            });
+            let (rmsgs, mut rfds) = ctx.prog_write(&setup_msgs, &[&buffer_fd]).unwrap();
+            assert!(rmsgs.concat() == setup_msgs);
+            assert!(rfds.len() == 1);
+            let output_fd = rfds.pop().unwrap();
+            assert!(get_file_contents(&output_fd, file_sz).unwrap() == base);
+
+            for scroll in [51, 90, 20, 0, 300] {
+                let data = draw(scroll);
+                update_file_contents(&buffer_fd, &data).unwrap();
+                ctx.prog_write_passthrough(build_msgs(|dst| {
+                    write_req_wl_surface_damage_buffer(dst, surface, 0, 0, w as i32, h as i32);
+                    write_req_wl_surface_commit(dst, surface);
+                }));
+                assert!(get_file_contents(&output_fd, file_sz).unwrap() == data);
+            }
+
+            /* Only report damage to opposite corners: the content between them should not be updated,
+             * unless it has been moved. */
+            let data = draw(310);
+            update_file_contents(&buffer_fd, &data).unwrap();
+            ctx.prog_write_passthrough(build_msgs(|dst| {
+                write_req_wl_surface_damage_buffer(dst, surface, 0, 0, 1, 1);
+                write_req_wl_surface_damage_buffer(dst, surface, w as i32 - 1, h as i32 - 1, 1, 1);
+                write_req_wl_surface_commit(dst, surface);
+            }));
+            let updated = get_file_contents(&output_fd, file_sz).unwrap();
+            let row = offset + h / 2 * stride;
+            let middle = row + 4 * (w / 2)..row + 4 * w;
+            let moved = updated[middle.clone()] == data[middle];
+            assert!(moved == wire_version.is_none());
+        })?;
+    }
+    Ok(StatusOk::Pass)
+}
+
 /** Test to check that damaged regions of DMABUF-type `wl_buffer`s are replicated. */
 #[cfg(feature = "dmabuf")]
 fn proto_dmabuf_damage(info: TestInfo, device: RenderDevice) -> TestResult {
@@ -5289,6 +5390,7 @@ fn main() -> ExitCode {
     register_single(t, &f, "shm_buffer", proto_shm_buffer);
     register_single(t, &f, "shm_damage", proto_shm_damage);
     register_single(t, &f, "shm_extend", proto_shm_extend);
+    register_single(t, &f, "shm_scroll", proto_shm_scroll);
     register_single(t, &f, "title_prefix", proto_title_prefix);
     register_single(t, &f, "toplevel_icon", proto_toplevel_icon);
     register_single(t, &f, "viewporter_damage", proto_viewporter_damage);
